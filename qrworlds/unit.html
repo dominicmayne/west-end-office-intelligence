@@ -290,12 +290,11 @@ const ROOMS = [
 /* ---------------- renderer ---------------- */
 const canvas = document.getElementById('c');
 const renderer = new THREE.WebGLRenderer({canvas, antialias:true, powerPreference:'high-performance'});
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 renderer.outputEncoding = THREE.sRGBEncoding;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.enabled = false; // shadows cost too much on laptops and phones
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x070b12);
 scene.fog = new THREE.FogExp2(0x070b12, 0.028);
@@ -577,6 +576,39 @@ const lampX = -3.2;
 box(S, mat.frame, lampX - 0.06, lampX + 0.06, -3.05, -2.93, 0, 5.2);
 const lampHead = box(S, new THREE.MeshBasicMaterial({color:0xffd59a}), lampX - 0.2, lampX + 0.2, -3.15, -2.83, 5.0, 5.2);
 
+
+/* ---------------- merge static meshes by material (fewer draw calls) ---------------- */
+function mergeGroup(g) {
+  const buckets = new Map(), keep = [];
+  g.updateMatrixWorld(true);
+  g.children.slice().forEach(o => {
+    if (!o.isMesh || o.isInstancedMesh || Array.isArray(o.material) || !o.geometry.index) return;
+    if (!buckets.has(o.material)) buckets.set(o.material, []);
+    buckets.get(o.material).push(o); g.remove(o);
+  });
+  buckets.forEach((list, m) => {
+    let nv = 0, ni = 0; list.forEach(o => { nv += o.geometry.attributes.position.count; ni += o.geometry.index.count; });
+    const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), uv = new Float32Array(nv * 2), idx = new Uint32Array(ni);
+    let v = 0, i = 0; const p = new THREE.Vector3(), nm = new THREE.Matrix3();
+    list.forEach(o => {
+      o.updateMatrix(); nm.getNormalMatrix(o.matrix);
+      const a = o.geometry.attributes, n = a.position.count;
+      for (let k = 0; k < n; k++) {
+        p.fromBufferAttribute(a.position, k).applyMatrix4(o.matrix); pos.set([p.x, p.y, p.z], (v + k) * 3);
+        p.fromBufferAttribute(a.normal, k).applyMatrix3(nm).normalize(); nor.set([p.x, p.y, p.z], (v + k) * 3);
+        uv.set([a.uv.getX(k), a.uv.getY(k)], (v + k) * 2);
+      }
+      const ix = o.geometry.index; for (let k = 0; k < ix.count; k++) idx[i + k] = ix.getX(k) + v;
+      v += n; i += ix.count; o.geometry.dispose();
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3)); geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2)); geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.add(new THREE.Mesh(geo, m));
+  });
+}
+[G.walls, G.fit, G.ceil, G.front, G.upper, G.context].forEach(mergeGroup);
+
 /* ---------------- plan outline + dimensions ---------------- */
 const outline = [
   [-T, -0.0], [W + T, 0], [W + T, M.r0], [M.rearW, M.r0], [M.rearW, M.r1 + T], [-T, M.r1 + T], [-T, 0],
@@ -612,7 +644,7 @@ G.dims.visible = false;
 /* ---------------- lights ---------------- */
 scene.add(new THREE.HemisphereLight(0x8ba4c8, 0x1a1712, 0.42));
 const moon = new THREE.DirectionalLight(0x9fb6d8, 0.55); moon.position.set(-8, 16, 10);
-moon.castShadow = true; moon.shadow.mapSize.set(1024, 1024);
+moon.castShadow = false; moon.shadow.mapSize.set(1024, 1024);
 Object.assign(moon.shadow.camera, {left:-12, right:12, top:14, bottom:-14, near:1, far:50}); moon.shadow.bias = -0.0008;
 scene.add(moon);
 const warm = [];
@@ -684,7 +716,7 @@ function setControls() {
   if (mode === 'plan') { c.enableRotate = false; c.enablePan = true; c.minDistance = 10; c.maxDistance = 90; c.screenSpacePanning = true; }
 }
 function setMode(m) {
-  if (m === mode) return; mode = m; hideRoom();
+  if (m === mode) return; mode = m; hideRoom(); dirty = true;
   const btns = [...document.querySelectorAll('#seg button')], pill = document.querySelector('#seg .pill');
   btns.forEach(b => { const on = b.dataset.mode === m; b.classList.toggle('on', on); if (on) { pill.style.width = b.offsetWidth + 'px'; pill.style.transform = `translateX(${b.offsetLeft}px)`; } });
   document.body.classList.toggle('inside', m === 'inside');
@@ -731,17 +763,9 @@ function topDownHeight() {
   return (QS * 0.56) / (half * a);
 }
 function setBuild(t) {
-  // code
-  plate.material.opacity = 1 - out(clamp((t - 1.3) / 1.5)); plate.visible = plate.material.opacity > 0.002;
-  let any = false;
-  mods.forEach((m, i) => {
-    const k = clamp((t - 1.3 - (m.d / maxD) * 0.9) / 1.1), e = io(k);
-    dummy.position.set(m.x, 0.07 - e * 0.12, m.z); dummy.scale.set(1, 1 - e * 0.85, 1); dummy.updateMatrix();
-    modMesh.setMatrixAt(i, dummy.matrix);
-    tmpCol.copy(m.col).lerp(paveCol, e); modMesh.setColorAt(i, tmpCol);
-    if (k < 1) any = true;
-  });
-  modMesh.instanceMatrix.needsUpdate = true; modMesh.instanceColor.needsUpdate = true; modMesh.visible = any;
+  t += 1.6; // QR tiles dropped from the intro: start where the plan draws in
+  // code (kept hidden)
+  modMesh.visible = false; plate.visible = false;
   // plan line
   const k1 = clamp((t - 1.8) / 1.2);
   ol.geometry.setDrawRange(0, Math.max(2, Math.ceil((outline.length - 1) * k1) + 1)); ol.visible = k1 > 0;
@@ -749,13 +773,12 @@ function setBuild(t) {
   // structure
   const kw = io(clamp((t - 2.6) / 2.0));
   [G.walls, G.fit, G.front].forEach(g => { g.scale.y = Math.max(0.001, kw); g.visible = kw > 0.001; });
-  G.base.visible = t > 1.3;
+  G.base.visible = true;
   const ku = io(clamp((t - 3.2) / 2.0));
   G.upper.visible = ku > 0.001; G.upper.scale.y = Math.max(0.001, ku);
   G.ceil.visible = kw >= 1;
   const kc = io(clamp((t - 3.4) / 2.0));
-  G.context.visible = t > 1.3;
-  G.context.children.forEach(o => { if (o.userData.y0 === undefined) o.userData.y0 = o.position.y; if (o.userData.y0 > 0) { const s = Math.max(0.001, kc); o.scale.y = s; o.position.y = o.userData.y0 * s; o.visible = kc > 0.01; } });
+  G.context.visible = true; G.context.scale.y = Math.max(0.001, kc);
   // lights, front to back
   warm.forEach((l, i) => l.intensity = 1.9 * out(clamp((t - 5.0 - i * 0.28) / 0.7)));
   const kl = out(clamp((t - 5.0) / 1.2));
@@ -828,6 +851,9 @@ function place(el, pos) {
   el.style.translate = `${(tmp.x * .5 + .5) * innerWidth}px ${(-tmp.y * .5 + .5) * innerHeight}px`;
   el.style.visibility = (tmp.z < 1 && tmp.z > -1) ? 'visible' : 'hidden';
 }
+let dirty = true;
+controls.addEventListener('change', () => { dirty = true; });
+addEventListener('resize', () => { dirty = true; });
 let clock = null; // test hook: set window.__bell.clock to step time by hand
 function frame(nowReal) {
   requestAnimationFrame(frame);
@@ -836,7 +862,7 @@ function frame(nowReal) {
     if (intro.s === null) intro.s = now;
     const t = (now - intro.s) / 1000; setBuild(t);
     camera.lookAt(controls.target);
-    if (t > 6.6) finishIntro();
+    if (t > 5.0) finishIntro();
   } else {
     if (tween) {
       const k = clamp((now - tween.s) / tween.d), e = io(k);
@@ -844,9 +870,13 @@ function frame(nowReal) {
       camera.fov = tween.f0 + (tween.f1 - tween.f0) * e; camera.updateProjectionMatrix();
       if (k >= 1) tween = null;
       camera.lookAt(controls.target);
-    } else controls.update();
-    scene.fog.density += (fogTarget - scene.fog.density) * 0.08;
+      dirty = true;
+    } else if (controls.update()) dirty = true;
+    const df = fogTarget - scene.fog.density;
+    if (Math.abs(df) > 1e-4) { scene.fog.density += df * 0.08; dirty = true; }
+    if (!dirty) return; // nothing moved: skip the frame
   }
+  dirty = false;
   LAB.forEach(l => place(l.el, l.pos));
   if (mode === 'plan') DIMS.forEach(d => place(d.el, d.pos));
   renderer.render(scene, camera);
