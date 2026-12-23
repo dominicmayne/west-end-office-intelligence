@@ -4,4 +4,7 @@ Disallow: /r/
 Disallow: /R/
 Disallow: /w/
 Disallow: /W/
+Disallow: /u/
+Disallow: /U/
+Disallow: /unit
 Sitemap: https://www.qrworlds.co.uk/sitemap.xml
